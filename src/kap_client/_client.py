@@ -2,7 +2,7 @@
 
 Wraps ``httpx.Client`` with:
 - Browser-like headers required by the KAP WAF
-- Automatic retry with exponential back-off
+- Configurable retry with exponential back-off and rate-limit hooks
 - ``RateLimitError`` on HTTP 429
 - ``EmptyResponseError`` when the response list is null or empty (optional guard)
 """
@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
+from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any, cast
 
@@ -41,9 +43,31 @@ _DEFAULT_HEADERS: dict[str, str] = {
     "Content-Type": "application/json",
 }
 
+_IGNORED_TEXT_TAGS = frozenset({"script", "style", "noscript"})
+_BLOCK_TEXT_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "br",
+        "tr",
+        "li",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+    }
+)
+_CELL_TEXT_TAGS = frozenset({"td", "th"})
+
 
 # ---------------------------------------------------------------------------
-# HTML attachment parser
+# HTML parsers
 # ---------------------------------------------------------------------------
 
 
@@ -87,6 +111,64 @@ class _AttachmentLinkParser(HTMLParser):
             self._current_text = ""
 
 
+class _DisclosureTextParser(HTMLParser):
+    """Extract readable plain text from a KAP disclosure HTML page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._parts: list[str] = []
+        self._ignored_depth = 0
+        self._row_cell_count = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_TEXT_TAGS:
+            self._ignored_depth += 1
+            return
+        if self._ignored_depth > 0:
+            return
+        if tag_lower == "tr":
+            self._row_cell_count = 0
+            self._parts.append("\n")
+        elif tag_lower in _CELL_TEXT_TAGS:
+            if self._row_cell_count > 0:
+                self._parts.append("\t")
+            self._row_cell_count += 1
+        elif tag_lower in _BLOCK_TEXT_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_lower = tag.lower()
+        if tag_lower in _IGNORED_TEXT_TAGS:
+            if self._ignored_depth > 0:
+                self._ignored_depth -= 1
+            return
+        if self._ignored_depth > 0:
+            return
+        if tag_lower in _BLOCK_TEXT_TAGS and tag_lower != "br":
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_depth == 0:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines: list[str] = []
+        prev_blank = False
+        for line in raw.splitlines():
+            normalized = re.sub(r"[ ]+", " ", line)
+            normalized = re.sub(r" *\t *", "\t", normalized).strip(" \t")
+            if not normalized:
+                if lines and not prev_blank:
+                    lines.append("")
+                prev_blank = True
+            else:
+                lines.append(normalized)
+                prev_blank = False
+        return "\n".join(lines).strip()
+
+
 # ---------------------------------------------------------------------------
 # HTTP client
 # ---------------------------------------------------------------------------
@@ -99,10 +181,43 @@ class KapHttpClient:
 
         with KapHttpClient() as client:
             rows = client.post(MEMBER_DISCLOSURE_QUERY_URL, body)
+
+    Parameters
+    ----------
+    timeout:
+        Per-request timeout in seconds.
+    max_retries:
+        Maximum number of attempts per request (must be ``>= 1``).
+    sleep_on_rate_limit:
+        If ``True`` (default), sleep and retry on HTTP 429 until
+        *max_retries* is exhausted.  Set to ``False`` in daemons/schedulers
+        that manage their own rate-limit queue so ``RateLimitError`` is raised
+        immediately.
+    before_request:
+        Optional callback invoked before each outgoing HTTP attempt (e.g. a
+        token-bucket limiter).
+    jitter:
+        Optional ``(min_seconds, max_seconds)`` delay applied before the
+        first attempt of each request.  Defaults to module-level
+        ``_jitter_range``.
     """
 
-    def __init__(self, timeout: float = _DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        timeout: float = _DEFAULT_TIMEOUT,
+        *,
+        max_retries: int = _MAX_RETRIES,
+        sleep_on_rate_limit: bool = True,
+        before_request: Callable[[], None] | None = None,
+        jitter: tuple[float, float] | None = None,
+    ) -> None:
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1")
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._sleep_on_rate_limit = sleep_on_rate_limit
+        self._before_request = before_request
+        self._jitter = jitter
         self._client: httpx.Client | None = None
 
     # ------------------------------------------------------------------
@@ -148,42 +263,34 @@ class KapHttpClient:
         raise_on_empty:
             If *True*, raise ``EmptyResponseError`` when the list is empty.
         """
-        if self._client is None:
-            raise RuntimeError("KapHttpClient must be used as a context manager")
-
+        client = self._require_client()
         payload = body.model_dump() if hasattr(body, "model_dump") else body
         last_exc: Exception | None = None
 
-        time.sleep(random.uniform(*_jitter_range))
-
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(self._max_retries):
+            self._pre_request(attempt)
             try:
-                response = self._client.post(url, json=payload)
+                response = client.post(url, json=payload)
             except httpx.TimeoutException as exc:
-                logger.warning("KAP request timed out (attempt %d/%d)", attempt + 1, _MAX_RETRIES)
+                logger.warning(
+                    "KAP request timed out (attempt %d/%d)", attempt + 1, self._max_retries
+                )
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
             except httpx.RequestError as exc:
                 logger.warning(
-                    "KAP network error %s (attempt %d/%d)", exc, attempt + 1, _MAX_RETRIES
+                    "KAP network error %s (attempt %d/%d)", exc, attempt + 1, self._max_retries
                 )
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
 
             if response.status_code == 429:
-                retry_after = self._parse_retry_after(response)
-                if attempt < _MAX_RETRIES - 1:
-                    logger.warning(
-                        "Rate limited by KAP, waiting %.0fs (attempt %d/%d)",
-                        retry_after or _BACKOFF_BASE ** (attempt + 1),
-                        attempt + 1,
-                        _MAX_RETRIES,
-                    )
-                    time.sleep(retry_after or _BACKOFF_BASE ** (attempt + 1))
-                    continue
-                raise RateLimitError(retry_after)
+                self._handle_rate_limit(response, attempt)
+                continue
 
             if response.status_code != 200:
                 raise KapError(
@@ -203,8 +310,8 @@ class KapHttpClient:
             return result
 
         if last_exc is not None:
-            raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts") from last_exc
-        raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts")
+            raise KapError(f"KAP request failed after {self._max_retries} attempts") from last_exc
+        raise KapError(f"KAP request failed after {self._max_retries} attempts")
 
     def get(
         self,
@@ -217,33 +324,31 @@ class KapHttpClient:
         Used for KAP endpoints that return JSON arrays directly (e.g. fund list,
         fund members list).
         """
-        if self._client is None:
-            raise RuntimeError("KapHttpClient must be used as a context manager")
-
+        client = self._require_client()
         last_exc: Exception | None = None
 
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(self._max_retries):
+            self._pre_request(attempt)
             try:
-                response = self._client.get(url)
+                response = client.get(url)
             except httpx.TimeoutException as exc:
-                logger.warning("KAP GET timed out (attempt %d/%d)", attempt + 1, _MAX_RETRIES)
+                logger.warning("KAP GET timed out (attempt %d/%d)", attempt + 1, self._max_retries)
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
             except httpx.RequestError as exc:
                 logger.warning(
-                    "KAP GET network error %s (attempt %d/%d)", exc, attempt + 1, _MAX_RETRIES
+                    "KAP GET network error %s (attempt %d/%d)", exc, attempt + 1, self._max_retries
                 )
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
 
             if response.status_code == 429:
-                retry_after = self._parse_retry_after(response)
-                if attempt < _MAX_RETRIES - 1:
-                    time.sleep(retry_after or _BACKOFF_BASE ** (attempt + 1))
-                    continue
-                raise RateLimitError(retry_after)
+                self._handle_rate_limit(response, attempt)
+                continue
 
             if response.status_code != 200:
                 raise KapError(
@@ -263,37 +368,44 @@ class KapHttpClient:
             return result
 
         if last_exc is not None:
-            raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts") from last_exc
-        raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts")
+            raise KapError(f"KAP request failed after {self._max_retries} attempts") from last_exc
+        raise KapError(f"KAP request failed after {self._max_retries} attempts")
 
     def get_html(self, url: str) -> str:
         """GET *url* and return the raw HTML body as a string.
 
-        Used for disclosure detail pages to parse attachment links.
+        Used for disclosure detail pages to parse attachment links or content.
         """
-        if self._client is None:
-            raise RuntimeError("KapHttpClient must be used as a context manager")
-
+        client = self._require_client()
         last_exc: Exception | None = None
 
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(self._max_retries):
+            self._pre_request(attempt)
             try:
-                response = self._client.get(url, headers={"Accept": "text/html"})
+                response = client.get(url, headers={"Accept": "text/html"})
             except httpx.TimeoutException as exc:
+                logger.warning(
+                    "KAP HTML GET timed out (attempt %d/%d)", attempt + 1, self._max_retries
+                )
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
             except httpx.RequestError as exc:
+                logger.warning(
+                    "KAP HTML GET network error %s (attempt %d/%d)",
+                    exc,
+                    attempt + 1,
+                    self._max_retries,
+                )
                 last_exc = exc
-                self._sleep_backoff(attempt)
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
                 continue
 
             if response.status_code == 429:
-                retry_after = self._parse_retry_after(response)
-                if attempt < _MAX_RETRIES - 1:
-                    time.sleep(retry_after or _BACKOFF_BASE ** (attempt + 1))
-                    continue
-                raise RateLimitError(retry_after)
+                self._handle_rate_limit(response, attempt)
+                continue
 
             if response.status_code != 200:
                 raise KapError(f"KAP returned HTTP {response.status_code} for {url}")
@@ -301,12 +413,87 @@ class KapHttpClient:
             return response.text
 
         if last_exc is not None:
-            raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts") from last_exc
-        raise KapError(f"KAP request failed after {_MAX_RETRIES} attempts")
+            raise KapError(f"KAP request failed after {self._max_retries} attempts") from last_exc
+        raise KapError(f"KAP request failed after {self._max_retries} attempts")
+
+    def get_bytes(self, url: str, *, headers: dict[str, str] | None = None) -> bytes:
+        """GET *url* and return the raw binary response body.
+
+        Used for downloading disclosure attachments (PDF, XLSX, ZIP, …).
+        """
+        client = self._require_client()
+        req_headers = {"Accept": "*/*"}
+        if headers:
+            req_headers.update(headers)
+        last_exc: Exception | None = None
+
+        for attempt in range(self._max_retries):
+            self._pre_request(attempt)
+            try:
+                response = client.get(url, headers=req_headers)
+            except httpx.TimeoutException as exc:
+                logger.warning(
+                    "KAP binary GET timed out (attempt %d/%d)", attempt + 1, self._max_retries
+                )
+                last_exc = exc
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
+                continue
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "KAP binary GET network error %s (attempt %d/%d)",
+                    exc,
+                    attempt + 1,
+                    self._max_retries,
+                )
+                last_exc = exc
+                if attempt < self._max_retries - 1:
+                    self._sleep_backoff(attempt)
+                continue
+
+            if response.status_code == 429:
+                self._handle_rate_limit(response, attempt)
+                continue
+
+            if response.status_code != 200:
+                raise KapError(f"KAP returned HTTP {response.status_code} for {url}")
+
+            return response.content
+
+        if last_exc is not None:
+            raise KapError(f"KAP request failed after {self._max_retries} attempts") from last_exc
+        raise KapError(f"KAP request failed after {self._max_retries} attempts")
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _require_client(self) -> httpx.Client:
+        if self._client is None:
+            raise RuntimeError("KapHttpClient must be used as a context manager")
+        return self._client
+
+    def _pre_request(self, attempt: int) -> None:
+        if self._before_request is not None:
+            self._before_request()
+        if attempt == 0:
+            lo, hi = self._jitter if self._jitter is not None else _jitter_range
+            if hi > 0:
+                time.sleep(random.uniform(lo, hi))
+
+    def _handle_rate_limit(self, response: httpx.Response, attempt: int) -> None:
+        retry_after = self._parse_retry_after(response)
+        if self._sleep_on_rate_limit and attempt < self._max_retries - 1:
+            delay = retry_after if retry_after is not None else _BACKOFF_BASE ** (attempt + 1)
+            logger.warning(
+                "Rate limited by KAP, waiting %.0fs (attempt %d/%d)",
+                delay,
+                attempt + 1,
+                self._max_retries,
+            )
+            time.sleep(delay)
+            return
+        raise RateLimitError(retry_after)
 
     @staticmethod
     def _extract_list(data: Any, url: str) -> list[dict[str, Any]]:
@@ -337,7 +524,7 @@ class KapHttpClient:
         time.sleep(_BACKOFF_BASE**attempt)
 
     # ------------------------------------------------------------------
-    # HTML utility (stateless, accessible without context manager)
+    # HTML utilities (stateless, accessible without context manager)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -346,3 +533,10 @@ class KapHttpClient:
         parser = _AttachmentLinkParser()
         parser.feed(html)
         return parser.links
+
+    @staticmethod
+    def extract_text(html: str) -> str:
+        """Extract clean plain text from a KAP disclosure detail HTML page."""
+        parser = _DisclosureTextParser()
+        parser.feed(html)
+        return parser.get_text()

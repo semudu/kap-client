@@ -161,3 +161,103 @@ def test_client_requires_context_manager() -> None:
 
     with pytest.raises(RuntimeError, match="context manager"):
         client.get_html("https://www.kap.org.tr/tr/Bildirim/1")
+
+    with pytest.raises(RuntimeError, match="context manager"):
+        client.get_bytes("https://www.kap.org.tr/tr/api/file/download/abc")
+
+
+# ---------------------------------------------------------------------------
+# Daemon controls & binary download
+# ---------------------------------------------------------------------------
+
+
+def test_max_retries_validation() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        KapHttpClient(max_retries=0)
+
+
+def test_sleep_on_rate_limit_false_raises_immediately(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        method="POST",
+        url=MEMBER_DISCLOSURE_QUERY_URL,
+        status_code=429,
+        headers={"Retry-After": "45"},
+    )
+    with (
+        KapHttpClient(max_retries=3, sleep_on_rate_limit=False) as client,
+        pytest.raises(RateLimitError) as exc_info,
+    ):
+        client.post(MEMBER_DISCLOSURE_QUERY_URL, {})
+    assert exc_info.value.retry_after == 45.0
+    assert len(httpx_mock.get_requests()) == 1
+
+
+def test_custom_max_retries(httpx_mock: HTTPXMock) -> None:
+    for _ in range(2):
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{FUND_LIST_URL}/YF/Y",
+            status_code=429,
+            headers={"Retry-After": "1"},
+        )
+    with KapHttpClient(max_retries=2) as client, pytest.raises(RateLimitError):
+        client.get(f"{FUND_LIST_URL}/YF/Y")
+    assert len(httpx_mock.get_requests()) == 2
+
+
+def test_before_request_hook_called_on_all_methods(httpx_mock: HTTPXMock) -> None:
+    calls = 0
+
+    def hook() -> None:
+        nonlocal calls
+        calls += 1
+
+    post_url = MEMBER_DISCLOSURE_QUERY_URL
+    get_url = f"{FUND_LIST_URL}/YF/Y"
+    html_url = "https://www.kap.org.tr/tr/Bildirim/1"
+    bin_url = "https://www.kap.org.tr/tr/api/file/download/xyz"
+
+    httpx_mock.add_response(method="POST", url=post_url, json=[])
+    httpx_mock.add_response(method="GET", url=get_url, json=[])
+    httpx_mock.add_response(method="GET", url=html_url, text="<html><body>ok</body></html>")
+    httpx_mock.add_response(method="GET", url=bin_url, content=b"%PDF-1.4")
+
+    with KapHttpClient(before_request=hook, jitter=(0.0, 0.0)) as client:
+        client.post(post_url, {})
+        client.get(get_url)
+        client.get_html(html_url)
+        data = client.get_bytes(bin_url)
+
+    assert data == b"%PDF-1.4"
+    assert calls == 4
+
+
+def test_get_bytes_raises_on_http_error(httpx_mock: HTTPXMock) -> None:
+    bin_url = "https://www.kap.org.tr/tr/api/file/download/missing"
+    httpx_mock.add_response(method="GET", url=bin_url, status_code=404, text="Not Found")
+    with KapHttpClient() as client, pytest.raises(KapError, match="HTTP 404"):
+        client.get_bytes(bin_url)
+
+
+def test_extract_text_strips_scripts_styles_and_formats_blocks() -> None:
+    html = """
+    <html>
+      <head><style>.a { color: red; }</style></head>
+      <body>
+        <script>console.log("ignore me");</script>
+        <h1>Bildirim Başlığı</h1>
+        <p>Birinci   paragraf.</p>
+        <table>
+          <tr><th>Kalem</th><th>Tutar</th></tr>
+          <tr><td>Gelir</td><td>100 TL</td></tr>
+        </table>
+      </body>
+    </html>
+    """
+    text = KapHttpClient.extract_text(html)
+    assert "ignore me" not in text
+    assert "color: red" not in text
+    assert "Bildirim Başlığı" in text
+    assert "Birinci paragraf." in text
+    assert "Kalem\tTutar" in text
+    assert "Gelir\t100 TL" in text

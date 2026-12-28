@@ -17,6 +17,9 @@ Public API
 :class:`Fund`
     A KAP-registered investment fund.
 
+:class:`DisclosureClass`
+    Enum of disclosure class codes (``ODA``, ``FR``, ``DG``, ``DUY``, ``DKB``).
+
 :class:`FundGroup`
     Enum of fund group codes (``BYF``, ``YF``, ``EYF``, …).
 
@@ -31,7 +34,7 @@ Exceptions
 :class:`CompanyNotFoundError`
 """
 
-from ._endpoints import FundGroup, FundSubject
+from ._endpoints import DisclosureClass, FundGroup, FundSubject
 from ._kap import Kap
 from ._models import Attachment, Company, Disclosure, Fund
 from .exceptions import CompanyNotFoundError, EmptyResponseError, KapError, RateLimitError
@@ -42,6 +45,7 @@ __all__ = [
     "Attachment",
     "Company",
     "Fund",
+    "DisclosureClass",
     "FundGroup",
     "FundSubject",
     "KapError",

@@ -126,12 +126,18 @@ class Disclosure(BaseModel, frozen=True):
         Publication date/time (UTC+3, no timezone info stored).
     company_name:
         Full name of the disclosing entity.
+    fund_code:
+        Short fund code (e.g. ``"THF"``); empty string for company disclosures.
     stock_codes:
         Comma-separated list of associated stock codes (may be empty).
     subject:
         Disclosure subject / category.
+    summary:
+        Short summary / teaser text returned by KAP; may be empty.
     disclosure_type:
         Type code returned by KAP (``"FS"``, ``"DG"``, ``"FR"``, …).
+    disclosure_class:
+        Disclosure class code returned by KAP (``"ODA"``, ``"FR"``, ``"DG"``, ``"DUY"``, ``"DKB"``).
     has_attachment:
         Whether the disclosure has file attachments.
     is_late:
@@ -152,6 +158,7 @@ class Disclosure(BaseModel, frozen=True):
     subject: str
     summary: str
     disclosure_type: str
+    disclosure_class: str = ""
     has_attachment: bool
     is_late: bool
     is_corrective: bool
@@ -182,6 +189,7 @@ class Disclosure(BaseModel, frozen=True):
             subject=row.subject or "",
             summary=(row.summary or "").strip(),
             disclosure_type=row.disclosureType or "",
+            disclosure_class=row.disclosureClass or "",
             has_attachment=has_att,
             is_late=row.isLate if row.isLate is not None else False,
             is_corrective=row.isCorrective if row.isCorrective is not None else False,

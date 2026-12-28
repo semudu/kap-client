@@ -1,412 +1,190 @@
 # kap-client for LLMs
 
-This document explains how an LLM should use kap-client safely and correctly when generating Python code, assistant responses, or automation scripts.
+This document explains how an LLM should use `kap-client` safely and correctly when generating Python code, assistant responses, or automation scripts.
 
-## 1. What kap-client is
+## 1. What `kap-client` is
 
-kap-client is a synchronous, type-safe Python client for KAP (Kamuyu Aydınlatma Platformu) — Turkey's Public Disclosure Platform.
+`kap-client` is a synchronous, strictly typed (`mypy --strict`, PEP 561) Python client for KAP (Kamuyu Aydınlatma Platformu) — Turkey's Public Disclosure Platform covering **both BIST-listed companies and investment funds**.
 
 Primary use cases:
-- Fetch company disclosures (KAP bildirim) by ticker symbol or OID
-- Fetch fund disclosures (fon bildirimi) for any fund group
-- Browse active or liquidated fund lists for all KAP fund groups (YF, BYF, EYF, OKS, GMF, …)
-- Look up portfolio management companies per fund group
-- Download attachment file links from a disclosure detail page
+- Fetch BIST company disclosures by ticker, OID, list of tickers/OIDs, or `company=None` (all-BIST market feed)
+- Filter disclosures by `DisclosureClass` (`ODA`, `FR`, `DG`, `DUY`, `DKB`) and `FundSubject` OIDs
+- Fetch fund disclosures for any fund group (`YF`, `BYF`, `EYF`, `OKS`, `GMF`, `GSF`, …) with automatic multi-year / 90-day chunking and optional server-side `fund_oids`
+- Read disclosure detail pages as raw HTML or clean plain text (`as_text=True`)
+- List and download disclosure attachments as raw `bytes`
+- Browse active/liquidated fund lists, portfolio management companies, and fund general metadata (`fetch_fund_general_info`)
 
 ## 2. Install and import
 
-Use Python 3.10+.
+Requires Python 3.10+.
 
 Install:
-- pip install kap-client
-- uv pip install kap-client
-- poetry add kap-client
+- `pip install kap-client`
+- `uv pip install kap-client`
+- `poetry add kap-client`
 
-Import:
-- from kap_client import Kap
-- Optional models: Disclosure, Attachment, Company, Fund, FundGroup, FundSubject
-- Optional exceptions: KapError, RateLimitError, EmptyResponseError, CompanyNotFoundError
+Public imports (never import from private `kap_client._endpoints`):
+- `from kap_client import Kap, DisclosureClass, FundGroup, FundSubject`
+- Models: `Disclosure`, `Attachment`, `Company`, `Fund`
+- Exceptions: `KapError`, `RateLimitError`, `EmptyResponseError`, `CompanyNotFoundError`
 
 ## 3. Core mental model for LLMs
 
-The main entrypoint is Kap used as a context manager.
+Always use `Kap` as a context manager (`with Kap() as kap:`). All network I/O must happen inside the block; calling methods outside raises `RuntimeError`. Instance caches are thread-safe (`RLock`).
 
-Pattern:
-1. Open client with `with Kap() as kap:`
-2. Call one of the methods:
-   - kap.fetch_companies(...)          -> list[Company]
-   - kap.find_company(ticker)          -> Company
-   - kap.fetch_funds(fund_group, ...)  -> list[Fund]
-   - kap.fetch_fund_members(...)       -> list[Company]
-   - kap.fetch_disclosures(...)        -> list[Disclosure]
-   - kap.fetch_fund_disclosures(...)   -> list[Disclosure]
-   - kap.fetch_fund_disclosures_by_filter(fund_oid, subject_oid, days=365) -> list[Disclosure]
-   - kap.fetch_attachments(index)      -> list[Attachment]
-3. All returned objects are frozen Pydantic models
+Available methods:
+- `kap.fetch_companies(*, refresh=False) -> list[Company]`
+- `kap.find_company(ticker, *, refresh=False) -> Company`
+- `kap.fetch_funds(fund_group, *, include_liquidated=False, refresh=False) -> list[Fund]`
+- `kap.fetch_fund_members(fund_group, *, refresh=False) -> list[Company]`
+- `kap.fetch_fund_general_info(permalink) -> dict[str, Any]`
+- `kap.fetch_disclosures(company, start_date, end_date, *, subject_oids=None, disclosure_class=None) -> list[Disclosure]`
+- `kap.fetch_fund_disclosures(start_date, end_date, *, fund_code=None, fund_group=None, fund_oids=None, subject_oids=None, disclosure_class=None) -> list[Disclosure]`
+- `kap.fetch_fund_disclosures_by_filter(fund_oid, subject_oid, days=365) -> list[Disclosure]`
+- `kap.fetch_disclosure_detail(disclosure, *, as_text=False) -> str`
+- `kap.fetch_attachments(disclosure_index) -> list[Attachment]`
+- `kap.download_attachment(attachment) -> bytes`
 
-Important:
-- API is synchronous (no native async)
-- All network I/O must happen inside the context manager
-- Company list and fund lists are cached per Kap instance automatically
-- Calling methods outside the context manager raises RuntimeError
+All returned domain objects are frozen Pydantic v2 models.
 
 ## 4. Main API contract
 
 Constructor:
-- Kap(timeout: float = 30.0)
-  - timeout: per-request HTTP timeout in seconds
-
-### Company methods
-
-- kap.fetch_companies(*, refresh: bool = False) -> list[Company]
-  - Returns all KAP member companies (listed and non-listed)
-  - Results cached for the lifetime of the context manager
-  - refresh=True forces a fresh network request
-
-- kap.find_company(ticker: str, *, refresh: bool = False) -> Company
-  - Resolves a BIST ticker to a Company object
-  - Ticker is case-insensitive ("thyao" == "THYAO")
-  - Raises CompanyNotFoundError if ticker is not found
-
-### Fund methods
-
-- kap.fetch_funds(fund_group: FundGroup | str, *, include_liquidated: bool = False, refresh: bool = False) -> list[Fund]
-  - fund_group: FundGroup enum or string value ("YF", "BYF", "EYF", …)
-  - include_liquidated=True also returns liquidated/tasfiye funds
-  - Results cached per (group, include_liquidated) combination
-
-- kap.fetch_fund_members(fund_group: FundGroup | str, *, refresh: bool = False) -> list[Company]
-  - Returns portfolio management companies (kurucu/yönetici) for the group
+```python
+Kap(
+    timeout: float = 30.0,
+    *,
+    max_retries: int = 3,
+    sleep_on_rate_limit: bool = True,
+    before_request: Callable[[], None] | None = None,
+    jitter: tuple[float, float] | None = None,
+)
+```
+- `max_retries`: must be `>= 1`.
+- `sleep_on_rate_limit=False`: raise `RateLimitError(retry_after)` immediately on HTTP 429 (recommended for daemons/schedulers with their own queue).
+- `before_request`: optional hook called before each outgoing HTTP attempt (e.g. token-bucket limiter).
+- `jitter`: optional `(min_s, max_s)` pre-request delay before attempt 0.
 
 ### Disclosure methods
 
-- kap.fetch_disclosures(
-    company: str,
-    start_date: str | date | datetime,
-    end_date: str | date | datetime,
-    *,
-    subject_oids: list[str] | None = None,
-  ) -> list[Disclosure]
-  - company: ticker symbol ("THYAO") or raw KAP OID hex string
-  - Ticker strings are auto-resolved via fetch_companies; OIDs are used directly
-  - Dates: "YYYY-MM-DD" strings, date, or datetime objects
-  - subject_oids: optional list of FundSubject OID values to filter results
-  - Returns disclosures sorted by publish_datetime, newest first
+- `kap.fetch_disclosures(company, start_date, end_date, *, subject_oids=None, disclosure_class=None) -> list[Disclosure]`
+  - `company`: `str` (ticker or OID), `Sequence[str]` (multiple tickers/OIDs), or `None` (all-BIST market feed).
+  - Cross-year ranges are split automatically along calendar-year boundaries, deduplicated by `index`, and sorted newest first.
+  - `disclosure_class`: `DisclosureClass` enum or code string (`"ODA"`, `"FR"`, `"DG"`, `"DUY"`, `"DKB"`).
+  - Raises `ValueError` if `start_date > end_date`.
 
-- kap.fetch_fund_disclosures(
-    start_date: str | date | datetime,
-    end_date: str | date | datetime,
-    *,
-    fund_code: str | None = None,
-    fund_group: FundGroup | str | None = None,
-    subject_oids: list[str] | None = None,
-  ) -> list[Disclosure]
-  - start_date / end_date: MUST be within the same calendar year (cross-year → HTTP 500)
-  - fund_code: short code filter e.g. "THF" (applied client-side)
-  - fund_group: optional group filter e.g. FundGroup.YATIRIM_FONLARI
-  - subject_oids: optional list of FundSubject OID values
-  - Use a year-by-year loop for multi-year searches (see snippet below)
+- `kap.fetch_fund_disclosures(start_date, end_date, *, fund_code=None, fund_group=None, fund_oids=None, subject_oids=None, disclosure_class=None) -> list[Disclosure]`
+  - **Automatic chunking:** multi-year and >90-day ranges are automatically split into KAP-safe chunks, deduplicated by `index`, and sorted newest first. No manual year loop is required.
+  - `fund_oids`: optional server-side `list[str]` filter (`fundOidList`).
+  - `fund_code`: optional client-side case-insensitive filter (e.g. `"AFA"`).
+  - `disclosure_class`: optional `DisclosureClass` enum or string.
 
-- kap.fetch_fund_disclosures_by_filter(
-    fund_oid: str,
-    subject_oid: str,
-    days: int = 365,
-  ) -> list[Disclosure]
-  - Preferred alternative to fetch_fund_disclosures when the fund OID is known
-  - Uses GET /tr/api/disclosure/filter/FILTERYFBF/{fund_oid}/{subject_oid}/{days}
-  - NO same-calendar-year constraint; filtering is server-side
-  - fund_oid: 32-character hex string from Fund.oid (obtained via fetch_funds())
-  - subject_oid: FundSubject OID value (e.g. FundSubject.PORTFOY_DAGILIM_RAPORU.value)
-  - days: look-back window, default 365; no API-enforced upper limit
-  - Returns disclosures sorted by publish_datetime, newest first
+- `kap.fetch_fund_disclosures_by_filter(fund_oid, subject_oid, days=365) -> list[Disclosure]`
+  - Preferred fast single-fund GET endpoint when `Fund.oid` is known.
 
-- kap.fetch_attachments(disclosure_index: int) -> list[Attachment]
-  - Fetches attachment metadata from the KAP JSON API
-  - disclosure_index: the index field from a Disclosure object
-  - Returns Attachment objects with direct download URLs of the form:
-    https://www.kap.org.tr/tr/api/file/download/{objId}
-  - Returns empty list if the disclosure has no attachments
+- `kap.fetch_disclosure_detail(disclosure, *, as_text=False) -> str`
+  - Accepts `int` index, numeric `str`, full URL, or `Disclosure`.
+  - Set `as_text=True` to strip `<script>`, `<style>`, `<noscript>`, and markup into clean plain text.
+
+- `kap.fetch_attachments(disclosure_index) -> list[Attachment]`
+  - Returns `Attachment(filename, url)` metadata.
+
+- `kap.download_attachment(attachment) -> bytes`
+  - Accepts `Attachment` or direct download URL string; sends `Referer: https://www.kap.org.tr/`.
+  - Raises `ValueError` if URL is empty.
+
+### Fund metadata
+
+- `kap.fetch_fund_general_info(permalink) -> dict[str, Any]`
+  - Fetches and parses general fund attributes from `https://www.kap.org.tr/tr/fon-bilgileri/genel/{permalink}`.
 
 ## 5. Data objects returned
 
-Company:
-- oid: str    (KAP hex OID, used as memberOid in queries)
-- name: str   (official registered name)
-- ticker: str (BIST stock code; empty string for non-listed entities)
+- `Company`: `oid`, `name`, `ticker`
+- `Fund`: `oid`, `code`, `title`, `fund_type`, `fund_group`, `is_active`, `permalink`
+- `Disclosure`: `index`, `publish_datetime`, `company_name`, `fund_code`, `stock_codes`, `subject`, `summary`, `disclosure_type`, `disclosure_class`, `has_attachment`, `is_late`, `is_corrective`, `is_english`, `url`
+- `Attachment`: `filename`, `url`
 
-Fund:
-- oid: str          (KAP hex OID, used in fund disclosure queries)
-- code: str         (short fund code, e.g. "AFA")
-- title: str        (full fund name)
-- fund_type: str    (e.g. "Hisse Senedi Fonu")
-- fund_group: FundGroup
-- is_active: bool   (False for liquidated funds)
-
-Disclosure:
-- index: int                      (unique KAP disclosure number)
-- publish_datetime: datetime      (publication time)
-- company_name: str
-- fund_code: str                  (short fund code e.g. "THF"; empty for company disclosures)
-- stock_codes: str                (may be empty for non-listed issuers)
-- subject: str                    (disclosure topic)
-- summary: str                    (short summary / teaser; may be empty)
-- disclosure_type: str
-- has_attachment: bool
-- is_late: bool
-- is_corrective: bool
-- is_english: bool
-- url: str                        (full URL to the KAP disclosure page)
-
-Attachment:
-- filename: str   (original file name)
-- url: str        (direct download URL)
-
-## 6. FundGroup enum values
+## 6. Enums
 
 ```python
-FundGroup.BORSA_YATIRIM_FONLARI          = "BYF"
-FundGroup.YATIRIM_FONLARI                = "YF"
-FundGroup.EMEKLILIK_YATIRIM_FONLARI      = "EYF"
-FundGroup.OKS_EMEKLILIK_YATIRIM_FONLARI  = "OKS"
-FundGroup.YABANCI_YATIRIM_FONLARI        = "YYF"
-FundGroup.VARLIK_FINANSMAN_FONLARI       = "VFF"
-FundGroup.KONUT_FINANSMAN_FONLARI        = "KFF"
-FundGroup.GAYRIMENKUL_YATIRIM_FONLARI    = "GMF"
-FundGroup.GIRISIM_SERMAYESI_FONLARI      = "GSF"
-FundGroup.PROJE_FINANSMAN_FONLARI        = "PFF"
-FundGroup.TASFIYE_EDILEN_YATIRIM_FONLARI = "TEYF"
+DisclosureClass.ODA = "ODA"  # Özel Durum Açıklamaları
+DisclosureClass.FR  = "FR"   # Finansal Raporlar
+DisclosureClass.DG  = "DG"   # Diğer Bildirimler
+DisclosureClass.DUY = "DUY"  # Düzenleyici Kurum Bildirimleri / Duyurular
+DisclosureClass.DKB = "DKB"  # Yatırım Fonları / Diğer Kuruluş Bildirimleri
 ```
 
-String values (e.g. "YF") are accepted everywhere FundGroup is accepted.
+`FundGroup`: `BYF`, `YF`, `EYF`, `OKS`, `YYF`, `VFF`, `KFF`, `GMF`, `GSF`, `PFF`, `TEYF`.
+`FundSubject`: e.g. `PORTFOY_DAGILIM_RAPORU`, `IZAHNAME`, `YATIRIMCI_BILGI_FORMU`, `OZEL_DURUM_ACIKLAMASI`, `FINANSAL_RAPOR`, etc.
 
-## 7. Canonical code snippets LLM should generate
+## 7. Canonical snippets
 
-Fetch company disclosures by ticker:
-
+All-BIST live market feed:
 ```python
-from kap_client import Kap
+from kap_client import DisclosureClass, Kap
 
 with Kap() as kap:
-    disclosures = kap.fetch_disclosures("THYAO", "2024-01-01", "2024-12-31")
-    for d in disclosures:
-        print(d.publish_datetime, d.subject, d.url)
-```
-
-Fetch disclosures and download attachments:
-
-```python
-from kap_client import Kap
-
-with Kap() as kap:
-    disclosures = kap.fetch_disclosures("EREGL", "2024-01-01", "2024-12-31")
-    for d in disclosures:
-        if d.has_attachment:
-            attachments = kap.fetch_attachments(d.index)
-            for a in attachments:
-                print(a.filename, a.url)
-```
-
-Browse active Yatırım Fonu (YF) funds:
-
-```python
-from kap_client import Kap, FundGroup
-
-with Kap() as kap:
-    funds = kap.fetch_funds(FundGroup.YATIRIM_FONLARI)
-    print(f"{len(funds)} active YF funds")
-```
-
-Fetch fund disclosures (new signature — no Fund object required):
-
-```python
-from kap_client import Kap, FundGroup
-
-with Kap() as kap:
-    disclosures = kap.fetch_fund_disclosures(
-        "2024-01-01", "2024-12-31",
-        fund_group=FundGroup.YATIRIM_FONLARI,
-        fund_code="AFA",
+    feed = kap.fetch_disclosures(
+        None,
+        "2024-03-01",
+        "2024-03-05",
+        disclosure_class=DisclosureClass.ODA,
     )
-    for d in disclosures:
-        print(d.publish_datetime, d.subject, d.summary)
+    for d in feed:
+        print(d.stock_codes, d.subject, d.url)
 ```
 
-Fetch fund disclosures across multiple years (year-loop — required by KAP API):
-
+Multi-company financial reports + detail text:
 ```python
-from datetime import date
-from kap_client import Kap, FundGroup
-from kap_client._endpoints import FundSubject
+from kap_client import DisclosureClass, Kap
 
 with Kap() as kap:
-    for year in range(date.today().year, 2019, -1):
-        disclosures = kap.fetch_fund_disclosures(
-            f"{year}-01-01", f"{year}-12-31",
-            fund_group=FundGroup.YATIRIM_FONLARI,
-            fund_code="THF",
-            subject_oids=[FundSubject.PORTFOY_DAGILIM_RAPORU.value],
-        )
-        if disclosures:
-            latest = disclosures[0]
-            attachments = kap.fetch_attachments(latest.index)
-            for a in attachments:
-                print(f"{a.filename}  →  {a.url}")
-            break
-```
-
-Fetch fund disclosures via per-fund filter endpoint (preferred — no year constraint, server-side filter):
-
-```python
-from kap_client import Kap, FundGroup, FundSubject
-
-with Kap() as kap:
-    # Get fund OID once from the fund list
-    funds = kap.fetch_funds(FundGroup.YATIRIM_FONLARI)
-    fund = next(f for f in funds if f.code == "THF")
-
-    disclosures = kap.fetch_fund_disclosures_by_filter(
-        fund_oid=fund.oid,
-        subject_oid=FundSubject.PORTFOY_DAGILIM_RAPORU.value,
-        days=365,
-    )
-    if disclosures:
-        latest = disclosures[0]  # sorted newest first
-        attachments = kap.fetch_attachments(latest.index)
-        for a in attachments:
-            print(f"{a.filename}  →  {a.url}")
-```
-
-Fetch latest izahname (prospectus) for a fund:
-
-```python
-from datetime import date
-from kap_client import Kap, FundGroup
-from kap_client._endpoints import FundSubject
-
-with Kap() as kap:
-    for year in range(date.today().year, 2012, -1):
-        disclosures = kap.fetch_fund_disclosures(
-            f"{year}-01-01", f"{year}-12-31",
-            fund_group=FundGroup.YATIRIM_FONLARI,
-            fund_code="TLY",
-            subject_oids=[FundSubject.IZAHNAME.value],
-        )
-        if disclosures:
-            attachments = kap.fetch_attachments(disclosures[0].index)
-            for a in attachments:
-                print(f"{a.filename}  →  {a.url}")
-            break
-```
-
-Filter disclosures by subject (using FundSubject OID):
-
-```python
-from kap_client import Kap, FundSubject
-
-with Kap() as kap:
-    disclosures = kap.fetch_disclosures(
-        "THYAO",
+    reports = kap.fetch_disclosures(
+        ["THYAO", "EREGL"],
         "2024-01-01",
-        "2024-12-31",
-        subject_oids=[FundSubject.OZEL_DURUM_ACIKLAMASI.value],
+        "2024-03-31",
+        disclosure_class=DisclosureClass.FR,
     )
+    if reports:
+        text = kap.fetch_disclosure_detail(reports[0], as_text=True)
+        print(text[:500])
 ```
 
-Resolve ticker to Company and use OID directly:
-
+Multi-year fund disclosures (auto-chunked) + attachment download:
 ```python
-from kap_client import Kap
+from pathlib import Path
+from kap_client import FundGroup, FundSubject, Kap
 
 with Kap() as kap:
-    co = kap.find_company("TCELL")
-    print(co.oid, co.name)
-    disclosures = kap.fetch_disclosures(co.oid, "2024-01-01", "2024-03-31")
+    funds = kap.fetch_funds(FundGroup.YATIRIM_FONLARI)
+    fund = next(f for f in funds if f.code == "AFA")
+
+    reports = kap.fetch_fund_disclosures(
+        "2024-01-01",
+        "2025-02-15",
+        fund_group=FundGroup.YATIRIM_FONLARI,
+        fund_oids=[fund.oid],
+        subject_oids=[FundSubject.PORTFOY_DAGILIM_RAPORU.value],
+    )
+    if reports and reports[0].has_attachment:
+        for att in kap.fetch_attachments(reports[0].index):
+            raw = kap.download_attachment(att)
+            Path(att.filename or "report.pdf").write_bytes(raw)
 ```
 
-Reuse one context manager for multiple calls:
+## 8. Error handling
 
-```python
-from kap_client import Kap, FundGroup
+Catch in order:
+1. `CompanyNotFoundError` (`.ticker`)
+2. `EmptyResponseError`
+3. `RateLimitError` (`.retry_after`)
+4. `KapError`
 
-with Kap() as kap:
-    # Company cache is shared across all calls in the same block
-    thyao = kap.find_company("THYAO")
-    tcell = kap.find_company("TCELL")   # no extra HTTP request
+## 9. Guidance for LLM outputs
 
-    thyao_disclosures = kap.fetch_disclosures(thyao.oid, "2024-01-01", "2024-12-31")
-    tcell_disclosures = kap.fetch_disclosures(tcell.oid, "2024-01-01", "2024-12-31")
-```
-
-## 8. Error handling policy for LLM outputs
-
-Preferred exception order:
-1. CompanyNotFoundError for unknown tickers
-2. EmptyResponseError for no rows returned
-3. RateLimitError for throttling
-4. KapError as generic fallback
-
-Example:
-
-```python
-from kap_client import Kap, KapError, RateLimitError, EmptyResponseError, CompanyNotFoundError
-
-try:
-    with Kap() as kap:
-        disclosures = kap.fetch_disclosures("THYAO", "2024-01-01", "2024-12-31")
-except CompanyNotFoundError as e:
-    print(f"Ticker not found: {e.ticker}")
-except EmptyResponseError:
-    print("No disclosures in selected range")
-except RateLimitError as e:
-    print(f"Rate limited. Retry after {e.retry_after} seconds")
-except KapError as e:
-    print(f"KAP error: {e}")
-```
-
-## 9. Constraints LLM must respect
-
-Operational constraints from KAP:
-- KAP may block datacenter IPs with 403/503 (WAF protection)
-- Rate limiting may apply; client retries 3 times with exponential back-off
-- **`start_date` and `end_date` in `fetch_fund_disclosures` must be within the same calendar year** — cross-year ranges return HTTP 500. Use a year-by-year loop for multi-year searches.
-- `fetch_fund_disclosures_by_filter` does **not** have this constraint; use it when fund OID is available.
-- Disclosures are returned by the API filtered by the exact date range given
-- OID strings are 32-character hex strings; tickers are short BIST codes
-
-Library behaviour:
-- Retries up to 3 times on 429 or transient errors with back-off
-- Raises RateLimitError after all retries exhausted on HTTP 429
-- Raises EmptyResponseError when the API returns an empty list
-- Raises RuntimeError if any method is called outside the context manager
-
-LLM guidance:
-- Pass ticker strings for listed companies, OID strings for non-listed entities
-- Reuse one context manager for all related calls — cache is shared
-- Prefer fetching a wide date range once over multiple narrow requests
-- **Always keep `start_date` / `end_date` within the same year for `fetch_fund_disclosures`**; use a year loop for multi-year searches
-- For `fetch_fund_disclosures`, pass `fund_code="XXX"` to filter by fund (no Fund object needed)
-- String "YF" / "BYF" etc. are equivalent to FundGroup enum values
-- `include_liquidated=True` is needed when searching historical data for defunct funds
-- `TASFIYE_EDILEN_YATIRIM_FONLARI ("TEYF")` is the dedicated group for liquidated YF funds
-
-## 10. When LLM should propose alternatives
-
-If user needs async:
-- State that kap-client is synchronous
-- Suggest asyncio.to_thread(...) wrapper
-
-If user gets 403/503 repeatedly:
-- Explain likely WAF/IP block
-- Suggest residential network or appropriate proxy strategy
-
-If user gets EmptyResponseError:
-- Suggest widening the date range
-- Check that the ticker/OID is correct and the company was listed at that time
-
-If user gets CompanyNotFoundError:
-- Verify the BIST ticker spelling (all-caps, e.g. "THYAO" not "Thyao")
-- Non-listed entities (portfolio management cos) do not have tickers; use fetch_companies() and filter by name
-
-If user needs attachment files:
-- Always check disclosure.has_attachment before calling fetch_attachments
-- fetch_attachments returns direct download URLs; downloading is up to the caller
+- Always import `FundSubject`, `FundGroup`, and `DisclosureClass` directly from `kap_client`.
+- Do NOT write manual year-loop boilerplate for `fetch_disclosures` or `fetch_fund_disclosures`; both chunk automatically.
+- Use `company=None` for market-wide BIST feeds, and a list of tickers/OIDs for batch queries.
+- Check `d.has_attachment` before calling `fetch_attachments(d.index)`, and use `download_attachment(att)` to fetch raw bytes.
+- If async is requested, wrap calls with `asyncio.to_thread(...)`.

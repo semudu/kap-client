@@ -30,12 +30,20 @@ NOTIFICATION_ATTACHMENT_URL = f"{BASE_URL}/tr/api/notification/attachment-detail
 FILE_DOWNLOAD_URL = f"{BASE_URL}/tr/api/file/download"  # + /{objId}
 # Fund-specific filter endpoint (no date-range limit): GET /FILTERYFBF/{fund_oid}/{subject_oid}/{days}
 FUND_DISCLOSURE_FILTER_URL = f"{BASE_URL}/tr/api/disclosure/filter/FILTERYFBF"
-# Fund-specific filter endpoint: GET /filter/FILTERYFBF/{fund_oid}/{subject_oid}/{days}
-FUND_DISCLOSURE_FILTER_URL = f"{BASE_URL}/tr/api/disclosure/filter/FILTERYFBF"
 
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
+
+
+class DisclosureClass(str, Enum):
+    """KAP bildirim sınıf kodları (disclosureClass)."""
+
+    ODA = "ODA"  # Özel Durum Açıklamaları
+    FR = "FR"  # Finansal Raporlar
+    DG = "DG"  # Diğer Bildirimler
+    DUY = "DUY"  # Düzenleyici Kurum Bildirimleri / Duyurular
+    DKB = "DKB"  # Yatırım Fonları / Diğer Kuruluş Bildirimleri
 
 
 class FundGroup(str, Enum):

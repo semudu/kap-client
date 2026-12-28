@@ -92,6 +92,20 @@ def test_disclosure_is_frozen() -> None:
         d.index = 999  # type: ignore[misc]
 
 
+def test_disclosure_class_parsing() -> None:
+    raw_absent = {"disclosureIndex": 1, "publishDate": "2024-01-01 00:00:00"}
+    d_absent = Disclosure.from_row(DisclosureRow.model_validate(raw_absent))
+    assert d_absent.disclosure_class == ""
+
+    raw_present = {
+        "disclosureIndex": 2,
+        "publishDate": "2024-01-01 00:00:00",
+        "disclosureClass": "ODA",
+    }
+    d_present = Disclosure.from_row(DisclosureRow.model_validate(raw_present))
+    assert d_present.disclosure_class == "ODA"
+
+
 # ---------------------------------------------------------------------------
 # CompanyRow → Company
 # ---------------------------------------------------------------------------

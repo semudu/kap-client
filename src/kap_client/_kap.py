@@ -2,10 +2,13 @@
 
 Usage::
 
-    from kap_client import Kap
+    from kap_client import Kap, DisclosureClass
 
     with Kap() as kap:
         disclosures = kap.fetch_disclosures("THYAO", "2024-01-01", "2024-12-31")
+        latest_oda = kap.fetch_disclosures(
+            None, "2024-03-01", "2024-03-05", disclosure_class=DisclosureClass.ODA
+        )
         funds = kap.fetch_funds("YF")
         attachments = kap.fetch_attachments(disclosures[0].index)
 """
@@ -15,12 +18,16 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date, datetime
+import threading
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from ._client import KapHttpClient
 from ._endpoints import (
+    BASE_URL,
     COMPANY_ITEMS_URL,
+    DISCLOSURE_DETAIL_URL,
     FILE_DOWNLOAD_URL,
     FUND_DISCLOSURE_FILTER_URL,
     FUND_DISCLOSURE_QUERY_URL,
@@ -29,6 +36,7 @@ from ._endpoints import (
     MEMBER_DISCLOSURE_QUERY_URL,
     NOTIFICATION_ATTACHMENT_URL,
     CompanyRow,
+    DisclosureClass,
     DisclosureRow,
     FilterDisclosureBasic,
     FundDisclosureQueryBody,
@@ -42,6 +50,7 @@ from .exceptions import CompanyNotFoundError
 logger = logging.getLogger(__name__)
 
 DateLike = str | date | datetime
+_FUND_MAX_CHUNK_DAYS = 90
 
 
 def _date_str(d: DateLike) -> str:
@@ -53,23 +62,103 @@ def _date_str(d: DateLike) -> str:
     return d.strftime("%Y-%m-%d")
 
 
+def _parse_date(d: DateLike) -> date:
+    """Normalise any date-like value to a ``datetime.date``."""
+    if isinstance(d, datetime):
+        return d.date()
+    if isinstance(d, date):
+        return d
+    return date.fromisoformat(d.strip()[:10])
+
+
+def _iter_year_chunks(start: date, end: date) -> list[tuple[date, date]]:
+    """Split ``[start, end]`` along calendar-year boundaries (inclusive)."""
+    if start > end:
+        raise ValueError("start_date must be <= end_date")
+    chunks: list[tuple[date, date]] = []
+    cur = start
+    while cur <= end:
+        year_end = date(cur.year, 12, 31)
+        chunk_end = min(year_end, end)
+        chunks.append((cur, chunk_end))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def _iter_fund_chunks(
+    start: date,
+    end: date,
+    max_days: int = _FUND_MAX_CHUNK_DAYS,
+) -> list[tuple[date, date]]:
+    """Split ``[start, end]`` by calendar-year boundaries and *max_days* windows."""
+    if start > end:
+        raise ValueError("start_date must be <= end_date")
+    if max_days < 1:
+        raise ValueError("max_days must be at least 1")
+    chunks: list[tuple[date, date]] = []
+    cur = start
+    while cur <= end:
+        year_end = date(cur.year, 12, 31)
+        window_end = cur + timedelta(days=max_days - 1)
+        chunk_end = min(year_end, end, window_end)
+        chunks.append((cur, chunk_end))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def _dedupe_and_sort(disclosures: list[Disclosure]) -> list[Disclosure]:
+    """Deduplicate disclosures by ``index`` and sort newest first."""
+    seen: set[int] = set()
+    unique: list[Disclosure] = []
+    for disc in disclosures:
+        if disc.index not in seen:
+            seen.add(disc.index)
+            unique.append(disc)
+    return sorted(unique, key=lambda d: d.publish_datetime, reverse=True)
+
+
+def _normalize_disclosure_class(value: DisclosureClass | str | None) -> str:
+    """Normalise a ``DisclosureClass`` enum or string value to its wire code."""
+    if value is None:
+        return ""
+    if isinstance(value, DisclosureClass):
+        return value.value
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return ""
+    try:
+        return DisclosureClass(cleaned).value
+    except ValueError:
+        return cleaned
+
+
 class Kap:
     """Facade for the KAP (Kamuyu Aydınlatma Platformu) API.
 
-    Provides friendly methods for fetching disclosures, company and fund lists,
-    and disclosure attachments.  All network I/O happens inside the context
-    manager block.
+    Provides friendly methods for fetching company and fund disclosures,
+    company and fund lists, disclosure detail pages, and file attachments.
+    All network I/O happens inside the context manager block.
 
     Caches
     ------
-    Company list and fund lists are cached per instance to avoid redundant
-    network requests.  Pass ``refresh=True`` to any cached method to force
-    a fresh fetch.
+    Company list and fund lists are cached per instance (thread-safe via
+    ``RLock``) to avoid redundant network requests.  Pass ``refresh=True`` to
+    any cached method to force a fresh fetch.
 
     Parameters
     ----------
     timeout:
         Per-request timeout in seconds (default: ``30.0``).
+    max_retries:
+        Maximum number of attempts per HTTP request (default: ``3``).
+    sleep_on_rate_limit:
+        If ``True`` (default), sleep and retry on HTTP 429 until
+        *max_retries* is exhausted.  Set to ``False`` in daemons/schedulers
+        that manage their own rate limiting.
+    before_request:
+        Optional callback invoked before each outgoing HTTP attempt.
+    jitter:
+        Optional ``(min_seconds, max_seconds)`` pre-request delay tuple.
 
     Examples
     --------
@@ -86,14 +175,29 @@ class Kap:
 
             # Download attachments from the first disclosure
             attachments = kap.fetch_attachments(disclosures[0].index)
+            if attachments:
+                data = kap.download_attachment(attachments[0])
     """
 
-    def __init__(self, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        timeout: float = 30.0,
+        *,
+        max_retries: int = 3,
+        sleep_on_rate_limit: bool = True,
+        before_request: Callable[[], None] | None = None,
+        jitter: tuple[float, float] | None = None,
+    ) -> None:
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._sleep_on_rate_limit = sleep_on_rate_limit
+        self._before_request = before_request
+        self._jitter = jitter
         self._http: KapHttpClient | None = None
+        self._cache_lock = threading.RLock()
 
         # --- instance-level caches ---
-        # ticker → Company  (populated by _resolve_companies)
+        # ticker → Company  (populated by _load_companies)
         self._companies_cache: dict[str, Company] = {}
         # oid → Company (same objects, alternate index)
         self._companies_by_oid_cache: dict[str, Company] = {}
@@ -107,7 +211,13 @@ class Kap:
     # ------------------------------------------------------------------
 
     def __enter__(self) -> Kap:
-        self._http = KapHttpClient(timeout=self._timeout).__enter__()
+        self._http = KapHttpClient(
+            timeout=self._timeout,
+            max_retries=self._max_retries,
+            sleep_on_rate_limit=self._sleep_on_rate_limit,
+            before_request=self._before_request,
+            jitter=self._jitter,
+        ).__enter__()
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -129,10 +239,13 @@ class Kap:
         refresh:
             Force a fresh network request, bypassing the instance cache.
         """
-        if not refresh and self._companies_cache:
-            return list(self._companies_cache.values())
+        if not refresh:
+            with self._cache_lock:
+                if self._companies_cache:
+                    return list(self._companies_cache.values())
         self._load_companies()
-        return list(self._companies_cache.values())
+        with self._cache_lock:
+            return list(self._companies_cache.values())
 
     def find_company(self, ticker: str, *, refresh: bool = False) -> Company:
         """Resolve a ticker symbol to a :class:`Company`.
@@ -150,12 +263,17 @@ class Kap:
             If the ticker cannot be found in the KAP member list.
         """
         ticker_upper = ticker.upper()
-        if not refresh and ticker_upper in self._companies_cache:
-            return self._companies_cache[ticker_upper]
+        if not refresh:
+            with self._cache_lock:
+                cached = self._companies_cache.get(ticker_upper)
+                if cached is not None:
+                    return cached
         self._load_companies()
-        if ticker_upper not in self._companies_cache:
+        with self._cache_lock:
+            found = self._companies_cache.get(ticker_upper)
+        if found is None:
             raise CompanyNotFoundError(ticker)
-        return self._companies_cache[ticker_upper]
+        return found
 
     # ------------------------------------------------------------------
     # Fund methods
@@ -184,8 +302,11 @@ class Kap:
         group = FundGroup(fund_group) if isinstance(fund_group, str) else fund_group
         cache_key = f"{group.value}-{'all' if include_liquidated else 'active'}"
 
-        if not refresh and cache_key in self._funds_cache:
-            return self._funds_cache[cache_key]
+        if not refresh:
+            with self._cache_lock:
+                cached = self._funds_cache.get(cache_key)
+                if cached is not None:
+                    return cached
 
         rows = http.get(f"{FUND_LIST_URL}/{group.value}/Y")
         funds = [Fund.from_row(FundRow.model_validate(r), group) for r in rows]
@@ -194,7 +315,8 @@ class Kap:
             liq_rows = http.get(f"{FUND_LIST_URL}/{group.value}/T")
             funds += [Fund.from_row(FundRow.model_validate(r), group) for r in liq_rows]
 
-        self._funds_cache[cache_key] = funds
+        with self._cache_lock:
+            self._funds_cache[cache_key] = funds
         return funds
 
     def fetch_fund_members(
@@ -216,12 +338,16 @@ class Kap:
         group = FundGroup(fund_group) if isinstance(fund_group, str) else fund_group
         cache_key = group.value
 
-        if not refresh and cache_key in self._fund_members_cache:
-            return self._fund_members_cache[cache_key]
+        if not refresh:
+            with self._cache_lock:
+                cached = self._fund_members_cache.get(cache_key)
+                if cached is not None:
+                    return cached
 
         rows = http.get(f"{FUND_MEMBERS_URL}/{group.value}")
         members = [Company.from_row(CompanyRow.model_validate(r)) for r in rows]
-        self._fund_members_cache[cache_key] = members
+        with self._cache_lock:
+            self._fund_members_cache[cache_key] = members
         return members
 
     def fetch_fund_general_info(self, permalink: str) -> dict[str, Any]:
@@ -238,7 +364,7 @@ class Kap:
             A dictionary containing parsed general information key-value pairs.
         """
         http = self._require_http()
-        url = f"https://www.kap.org.tr/tr/fon-bilgileri/genel/{permalink}"
+        url = f"{BASE_URL}/tr/fon-bilgileri/genel/{permalink}"
         html = http.get_html(url)
 
         # Extract Next.js chunks from self.__next_f.push
@@ -254,7 +380,7 @@ class Kap:
 
         full_payload = "".join(chunks)
 
-        results = {}
+        results: dict[str, Any] = {}
 
         # Parse all objects having "itemName", "itemKey", "value"
         idx = 0
@@ -310,20 +436,24 @@ class Kap:
 
     def fetch_disclosures(
         self,
-        company: str,
+        company: str | Sequence[str] | None,
         start_date: DateLike,
         end_date: DateLike,
         *,
         subject_oids: list[str] | None = None,
+        disclosure_class: DisclosureClass | str | None = None,
     ) -> list[Disclosure]:
         """Fetch company disclosures for the given date range.
+
+        Cross-year date ranges are split automatically along calendar-year
+        boundaries, deduplicated by disclosure index, and sorted newest first.
 
         Parameters
         ----------
         company:
-            Ticker symbol (e.g. ``"THYAO"``).  Passed as-is into
-            ``mkkMemberOidList`` if it looks like an OID, otherwise the
-            company list is fetched to resolve the OID.
+            Single BIST ticker or KAP OID (e.g. ``"THYAO"``), a sequence of
+            tickers/OIDs (e.g. ``["THYAO", "EREGL"]``), or ``None`` to fetch
+            the all-BIST market disclosure feed.
         start_date:
             Range start (inclusive).  String ``"YYYY-MM-DD"``, ``date``, or
             ``datetime``.
@@ -331,6 +461,9 @@ class Kap:
             Range end (inclusive).
         subject_oids:
             Optional list of KAP subject OID strings to filter by.
+        disclosure_class:
+            Optional :class:`DisclosureClass` enum or code string (e.g.
+            ``"ODA"``, ``"FR"``, ``"DG"``, ``"DUY"``, ``"DKB"``).
 
         Returns
         -------
@@ -338,23 +471,25 @@ class Kap:
             Disclosures sorted by publication datetime, newest first.
         """
         http = self._require_http()
+        start = _parse_date(start_date)
+        end = _parse_date(end_date)
+        chunks = _iter_year_chunks(start, end)
+        member_oids = self._resolve_member_oids(company)
+        disc_class = _normalize_disclosure_class(disclosure_class)
 
-        # Resolve ticker → OID if needed
-        if self._looks_like_oid(company):
-            member_oid = company
-        else:
-            co = self.find_company(company)
-            member_oid = co.oid
+        disclosures: list[Disclosure] = []
+        for chunk_start, chunk_end in chunks:
+            body = MemberDisclosureQueryBody(
+                fromDate=_date_str(chunk_start),
+                toDate=_date_str(chunk_end),
+                mkkMemberOidList=member_oids,
+                subjectList=subject_oids or [],
+                disclosureClass=disc_class,
+            )
+            rows = http.post(MEMBER_DISCLOSURE_QUERY_URL, body)
+            disclosures.extend(Disclosure.from_row(DisclosureRow.model_validate(r)) for r in rows)
 
-        body = MemberDisclosureQueryBody(
-            fromDate=_date_str(start_date),
-            toDate=_date_str(end_date),
-            mkkMemberOidList=[member_oid],
-            subjectList=subject_oids or [],
-        )
-        rows = http.post(MEMBER_DISCLOSURE_QUERY_URL, body)
-        disclosures = [Disclosure.from_row(DisclosureRow.model_validate(r)) for r in rows]
-        return sorted(disclosures, key=lambda d: d.publish_datetime, reverse=True)
+        return _dedupe_and_sort(disclosures)
 
     def fetch_fund_disclosures(
         self,
@@ -363,9 +498,15 @@ class Kap:
         *,
         fund_code: str | None = None,
         fund_group: FundGroup | str | None = None,
+        fund_oids: list[str] | None = None,
         subject_oids: list[str] | None = None,
+        disclosure_class: DisclosureClass | str | None = None,
     ) -> list[Disclosure]:
         """Fetch fund disclosures for the given date range.
+
+        Date ranges spanning multiple calendar years or exceeding 90 days are
+        automatically chunked into KAP-safe requests, deduplicated by index,
+        and sorted newest first.
 
         Parameters
         ----------
@@ -380,27 +521,40 @@ class Kap:
         fund_group:
             Optional :class:`FundGroup` enum or string (``"YF"``, ``"EYF"``, …).
             When provided, restricts results to that fund type.
+        fund_oids:
+            Optional list of KAP fund OIDs to filter server-side
+            (``fundOidList``).
         subject_oids:
             Optional list of KAP subject OID strings to filter by.
+        disclosure_class:
+            Optional :class:`DisclosureClass` enum or code string (e.g.
+            ``"ODA"``, ``"FR"``, ``"DKB"``).
         """
         http = self._require_http()
+        start = _parse_date(start_date)
+        end = _parse_date(end_date)
+        chunks = _iter_fund_chunks(start, end)
         group = FundGroup(fund_group) if isinstance(fund_group, str) else fund_group
+        disc_class = _normalize_disclosure_class(disclosure_class)
 
-        body = FundDisclosureQueryBody(
-            fromDate=_date_str(start_date),
-            toDate=_date_str(end_date),
-            fundOidList=[],
-            fundTypeList=[group.value] if group else [],
-            subjectList=subject_oids or [],
-        )
-        rows = http.post(FUND_DISCLOSURE_QUERY_URL, body)
-        disclosures = [Disclosure.from_row(DisclosureRow.model_validate(r)) for r in rows]
+        disclosures: list[Disclosure] = []
+        for chunk_start, chunk_end in chunks:
+            body = FundDisclosureQueryBody(
+                fromDate=_date_str(chunk_start),
+                toDate=_date_str(chunk_end),
+                fundOidList=fund_oids or [],
+                fundTypeList=[group.value] if group else [],
+                subjectList=subject_oids or [],
+                disclosureClass=disc_class,
+            )
+            rows = http.post(FUND_DISCLOSURE_QUERY_URL, body)
+            disclosures.extend(Disclosure.from_row(DisclosureRow.model_validate(r)) for r in rows)
 
         if fund_code:
             code_upper = fund_code.upper()
             disclosures = [d for d in disclosures if d.fund_code.upper() == code_upper]
 
-        return sorted(disclosures, key=lambda d: d.publish_datetime, reverse=True)
+        return _dedupe_and_sort(disclosures)
 
     def fetch_fund_disclosures_by_filter(
         self,
@@ -410,8 +564,8 @@ class Kap:
     ) -> list[Disclosure]:
         """Fetch fund disclosures using the per-fund filter endpoint.
 
-        Unlike ``fetch_fund_disclosures`` (which uses the ``byCriteria`` POST
-        endpoint and fails for date ranges > ~90 days), this method uses the
+        Unlike ``byCriteria`` POST calls (which require chunking for large
+        ranges), this method uses the
         ``GET /tr/api/disclosure/filter/FILTERYFBF/{fund_oid}/{subject_oid}/{days}``
         endpoint that KAP's own fund-detail page uses.  It has no date-range
         limit and returns only disclosures for the specific fund.
@@ -454,6 +608,42 @@ class Kap:
             disclosures.append(Disclosure.from_row(row))
         return sorted(disclosures, key=lambda d: d.publish_datetime, reverse=True)
 
+    def fetch_disclosure_detail(
+        self,
+        disclosure: int | str | Disclosure,
+        *,
+        as_text: bool = False,
+    ) -> str:
+        """Fetch a disclosure detail page as raw HTML or extracted plain text.
+
+        Parameters
+        ----------
+        disclosure:
+            Disclosure index (``int`` or numeric ``str``), full URL, or a
+            :class:`Disclosure` object.
+        as_text:
+            When ``True``, strip scripts/styles/markup and return clean plain
+            text suitable for search or LLM processing.
+        """
+        http = self._require_http()
+        if isinstance(disclosure, Disclosure):
+            url = disclosure.url
+        elif isinstance(disclosure, int):
+            url = f"{DISCLOSURE_DETAIL_URL}/{disclosure}"
+        else:
+            value = disclosure.strip()
+            if not value:
+                raise ValueError("disclosure must not be empty")
+            if value.startswith(("http://", "https://")):
+                url = value
+            else:
+                url = f"{DISCLOSURE_DETAIL_URL}/{value}"
+
+        html = http.get_html(url)
+        if as_text:
+            return KapHttpClient.extract_text(html)
+        return html
+
     def fetch_attachments(self, disclosure_index: int) -> list[Attachment]:
         """Return all attachments for the given disclosure index.
 
@@ -478,6 +668,25 @@ class Kap:
                 attachments.append(Attachment(filename=file_name, url=att_url))
         return attachments
 
+    def download_attachment(self, attachment: Attachment | str) -> bytes:
+        """Download an attachment file and return its raw bytes.
+
+        Parameters
+        ----------
+        attachment:
+            An :class:`Attachment` object or a direct download URL string.
+
+        Raises
+        ------
+        ValueError:
+            If the attachment URL is empty.
+        """
+        http = self._require_http()
+        url = (attachment.url if isinstance(attachment, Attachment) else attachment).strip()
+        if not url:
+            raise ValueError("attachment URL must not be empty")
+        return http.get_bytes(url, headers={"Referer": f"{BASE_URL}/"})
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -487,13 +696,26 @@ class Kap:
             raise RuntimeError("Kap must be used as a context manager: `with Kap() as kap: ...`")
         return self._http
 
+    def _resolve_member_oids(self, company: str | Sequence[str] | None) -> list[str]:
+        if company is None:
+            return []
+        targets = [company] if isinstance(company, str) else list(company)
+        oids: list[str] = []
+        for item in targets:
+            if self._looks_like_oid(item):
+                oids.append(item)
+            else:
+                co = self.find_company(item)
+                oids.append(co.oid)
+        return oids
+
     def _load_companies(self) -> None:
-        """Fetch KAP member companies by type and populate caches."""
+        """Fetch KAP member companies by type and swap caches atomically."""
         http = self._require_http()
         # Fetch all member types that list companies
         member_types = ["HT", "YK", "PYS", "BDK", "DCS", "DDK", "DK", "KVH"]
-        self._companies_cache.clear()
-        self._companies_by_oid_cache.clear()
+        by_ticker: dict[str, Company] = {}
+        by_oid: dict[str, Company] = {}
         for mtype in member_types:
             try:
                 rows = http.get(f"{COMPANY_ITEMS_URL}/{mtype}/A")
@@ -503,12 +725,15 @@ class Kap:
                 row = CompanyRow.model_validate(raw)
                 company = Company.from_row(row)
                 if company.oid:
-                    self._companies_by_oid_cache[company.oid] = company
+                    by_oid[company.oid] = company
                 if company.ticker:
                     for code in company.ticker.split(","):
                         code = code.strip().upper()
                         if code:
-                            self._companies_cache[code] = company
+                            by_ticker[code] = company
+        with self._cache_lock:
+            self._companies_cache = by_ticker
+            self._companies_by_oid_cache = by_oid
 
     @staticmethod
     def _looks_like_oid(value: str) -> bool:
