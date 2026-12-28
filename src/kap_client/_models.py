@@ -12,7 +12,15 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
-from ._endpoints import BASE_URL, CompanyRow, DisclosureRow, FundGroup, FundRow
+from ._endpoints import (
+    BASE_URL,
+    CompanyRow,
+    DisclosureRow,
+    ExpectedDisclosureRow,
+    FundGroup,
+    FundRow,
+    LiveDisclosureRow,
+)
 
 if TYPE_CHECKING:
     pass
@@ -211,3 +219,90 @@ class Attachment(BaseModel, frozen=True):
 
     filename: str
     url: str
+
+
+class FundDocument(BaseModel, frozen=True):
+    """A pinned official document from a fund's KAP summary page."""
+
+    doc_type: str
+    file_oid: str
+    disclosure_index: int | None = None
+    filename: str = ""
+    extension: str = ""
+    url: str = ""
+
+
+class FundSummary(BaseModel, frozen=True):
+    """Structured metadata and official document links from ``/fon-bilgileri/ozet/``."""
+
+    oid: str
+    fund_code: str
+    fund_name: str
+    fund_type: str
+    founder_title: str
+    founder_oid: str
+    is_active: bool
+    permalink: str
+    documents: dict[str, list[FundDocument]]
+
+    def latest_document(self, doc_type: str) -> FundDocument | None:
+        """Return the first (latest) document for *doc_type* (case-insensitive)."""
+        needle = doc_type.strip().upper()
+        for key, docs in self.documents.items():
+            if key.upper() == needle and docs:
+                return docs[0]
+        return None
+
+
+class ExpectedDisclosure(BaseModel, frozen=True):
+    """A scheduled upcoming disclosure from KAP expected-disclosure inquiry endpoints."""
+
+    start_date: str
+    end_date: str
+    subject: str
+    year: int | None
+    rule_type: str
+    fund_code: str
+    fund_name: str
+    company_title: str
+    stock_code: str
+
+    @classmethod
+    def from_row(cls, row: ExpectedDisclosureRow) -> ExpectedDisclosure:
+        return cls(
+            start_date=row.startDate or "",
+            end_date=row.endDate or "",
+            subject=row.subject or "",
+            year=row.year,
+            rule_type=row.ruleType or "",
+            fund_code=row.fundCode or "",
+            fund_name=row.fundName or "",
+            company_title=row.companyTitle or "",
+            stock_code=row.stockCode or "",
+        )
+
+
+class LiveDisclosure(BaseModel, frozen=True):
+    """A lightweight disclosure item from KAP's live feed endpoint."""
+
+    index: int
+    publish_datetime: datetime
+    title: str
+    subject: str
+    summary: str
+    url: str
+
+    @classmethod
+    def from_row(cls, row: LiveDisclosureRow) -> LiveDisclosure:
+        try:
+            pub_dt = _parse_datetime(row.publishDate)
+        except ValueError:
+            pub_dt = datetime.min
+        return cls(
+            index=row.disclosureIndex,
+            publish_datetime=pub_dt,
+            title=(row.title or "").strip(),
+            subject=(row.subject or "").strip(),
+            summary=(row.summary or "").strip(),
+            url=f"{BASE_URL}/tr/Bildirim/{row.disclosureIndex}",
+        )

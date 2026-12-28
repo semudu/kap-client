@@ -36,7 +36,16 @@ Exceptions
 
 from ._endpoints import DisclosureClass, FundGroup, FundSubject
 from ._kap import Kap
-from ._models import Attachment, Company, Disclosure, Fund
+from ._models import (
+    Attachment,
+    Company,
+    Disclosure,
+    ExpectedDisclosure,
+    Fund,
+    FundDocument,
+    FundSummary,
+    LiveDisclosure,
+)
 from .exceptions import CompanyNotFoundError, EmptyResponseError, KapError, RateLimitError
 
 __all__ = [
@@ -45,6 +54,10 @@ __all__ = [
     "Attachment",
     "Company",
     "Fund",
+    "FundDocument",
+    "FundSummary",
+    "ExpectedDisclosure",
+    "LiveDisclosure",
     "DisclosureClass",
     "FundGroup",
     "FundSubject",

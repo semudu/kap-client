@@ -274,13 +274,19 @@ Context manager owning the HTTP session and thread-safe (`RLock`) instance cache
 | `find_company(ticker, *, refresh=False) -> Company` | Case-insensitive ticker → `Company` lookup |
 | `fetch_funds(fund_group, *, include_liquidated=False, refresh=False) -> list[Fund]` | Active (and optionally liquidated) funds for a `FundGroup` |
 | `fetch_fund_members(fund_group, *, refresh=False) -> list[Company]` | Portfolio management companies for a `FundGroup` |
-| `fetch_fund_general_info(permalink) -> dict[str, Any]` | Parsed general metadata from a fund's KAP info page |
+| `fetch_fund_general_info(permalink) -> dict[str, Any]` | Parsed general metadata from a fund's KAP info page (resolves Next.js RSC `$xx` chunks) |
+| `fetch_fund_summary(permalink) -> FundSummary` | Pinned official documents (`IZAHNAME`, `BILGI_FORMU`, `ICTUZUK`, …) and summary metadata |
 | `fetch_disclosures(company, start_date, end_date, *, subject_oids=None, disclosure_class=None) -> list[Disclosure]` | Company / multi-company / all-BIST (`None`) disclosures with automatic cross-year chunking |
 | `fetch_fund_disclosures(start_date, end_date, *, fund_code=None, fund_group=None, fund_oids=None, subject_oids=None, disclosure_class=None) -> list[Disclosure]` | Fund disclosures with automatic year + 90-day chunking |
 | `fetch_fund_disclosures_by_filter(fund_oid, subject_oid, days=365) -> list[Disclosure]` | Per-fund GET filter endpoint (no date-range limit) |
-| `fetch_disclosure_detail(disclosure, *, as_text=False) -> str` | Raw HTML or clean extracted text for an index, URL, or `Disclosure` |
+| `fetch_disclosure_detail(disclosure, *, as_text=False, use_export=False) -> str` | Raw HTML or clean extracted text (`use_export=True` uses KAP's navbar-free export HTML) |
+| `fetch_disclosure_tables(disclosure) -> list[list[list[str]]]` | Structured HTML tables from KAP's clean export endpoint (ideal for TER/TGO & commission filings) |
+| `fetch_expected_fund_disclosures(*, fund_group=None, fund_oids=None, member_oids=None) -> list[ExpectedDisclosure]` | Scheduled upcoming fund disclosure calendar |
+| `fetch_expected_company_disclosures(company=None, *, start_date=None, end_date=None) -> list[ExpectedDisclosure]` | Scheduled upcoming BIST company disclosure calendar |
+| `fetch_live_disclosures() -> list[LiveDisclosure]` | Lightweight market-wide live KAP feed |
 | `fetch_attachments(disclosure_index) -> list[Attachment]` | Attachment metadata and direct download URLs |
 | `download_attachment(attachment) -> bytes` | Downloads raw bytes for an `Attachment` or URL string |
+| `download_annual_archive(oid, year) -> bytes` | Downloads KAP's annual ZIP archive of disclosure texts for an entity OID |
 
 ### Enums
 
@@ -294,6 +300,9 @@ Context manager owning the HTTP session and thread-safe (`RLock`) instance cache
 - **`Attachment`**: `filename`, `url`
 - **`Company`**: `oid`, `name`, `ticker`
 - **`Fund`**: `oid`, `code`, `title`, `fund_type`, `fund_group`, `is_active`, `permalink`
+- **`FundSummary`** / **`FundDocument`**: pinned official fund documents (`latest_document("BILGI_FORMU")`, `latest_document("IZAHNAME")`, …)
+- **`ExpectedDisclosure`**: `start_date`, `end_date`, `subject`, `year`, `rule_type`, `fund_code`, `fund_name`, `company_title`, `stock_code`
+- **`LiveDisclosure`**: `index`, `publish_datetime`, `title`, `subject`, `summary`, `url`
 
 ### Exceptions
 

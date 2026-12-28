@@ -15,7 +15,6 @@ Usage::
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -26,25 +25,50 @@ from typing import Any
 from ._client import KapHttpClient
 from ._endpoints import (
     BASE_URL,
+    BATCH_NEWS_YEAR_URL,
     COMPANY_ITEMS_URL,
     DISCLOSURE_DETAIL_URL,
+    DISCLOSURE_EXPORT_EXCEL_URL,
+    DISCLOSURE_LIVE_URL,
+    EXPECTED_COMPANY_DISCLOSURES_URL,
+    EXPECTED_FUND_DISCLOSURES_URL,
     FILE_DOWNLOAD_URL,
     FUND_DISCLOSURE_FILTER_URL,
     FUND_DISCLOSURE_QUERY_URL,
+    FUND_GENERAL_INFO_URL,
     FUND_LIST_URL,
     FUND_MEMBERS_URL,
+    FUND_SUMMARY_URL,
     MEMBER_DISCLOSURE_QUERY_URL,
     NOTIFICATION_ATTACHMENT_URL,
     CompanyRow,
     DisclosureClass,
     DisclosureRow,
+    ExpectedCompanyDisclosureQueryBody,
+    ExpectedDisclosureRow,
+    ExpectedFundDisclosureQueryBody,
     FilterDisclosureBasic,
     FundDisclosureQueryBody,
     FundGroup,
     FundRow,
+    LiveDisclosureRow,
     MemberDisclosureQueryBody,
 )
-from ._models import Attachment, Company, Disclosure, Fund
+from ._models import (
+    Attachment,
+    Company,
+    Disclosure,
+    ExpectedDisclosure,
+    Fund,
+    FundSummary,
+    LiveDisclosure,
+)
+from ._parsers import (
+    extract_disclosure_export_text,
+    parse_disclosure_export_tables,
+    parse_fund_general_info_from_html,
+    parse_fund_summary_from_html,
+)
 from .exceptions import CompanyNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -353,6 +377,9 @@ class Kap:
     def fetch_fund_general_info(self, permalink: str) -> dict[str, Any]:
         """Fetch general information of a fund from its KAP permalink page.
 
+        Next.js RSC ``$xx`` text-chunk references are automatically resolved so
+        long fields such as investment strategy and trading hours return full text.
+
         Parameters
         ----------
         permalink:
@@ -364,71 +391,22 @@ class Kap:
             A dictionary containing parsed general information key-value pairs.
         """
         http = self._require_http()
-        url = f"{BASE_URL}/tr/fon-bilgileri/genel/{permalink}"
+        url = f"{FUND_GENERAL_INFO_URL}/{permalink}"
         html = http.get_html(url)
+        return parse_fund_general_info_from_html(html)
 
-        # Extract Next.js chunks from self.__next_f.push
-        chunks = []
-        matches = re.finditer(r'self\.__next_f\.push\(\[\d+,\s*"(.*?)"\]\)', html)
-        for m in matches:
-            escaped_chunk = m.group(1)
-            try:
-                chunk = json.loads(f'"{escaped_chunk}"')
-                chunks.append(chunk)
-            except Exception:
-                pass
+    def fetch_fund_summary(self, permalink: str) -> FundSummary:
+        """Fetch structured summary metadata and pinned official documents for a fund.
 
-        full_payload = "".join(chunks)
-
-        results: dict[str, Any] = {}
-
-        # Parse all objects having "itemName", "itemKey", "value"
-        idx = 0
-        while True:
-            idx = full_payload.find('"itemName":', idx)
-            if idx == -1:
-                break
-
-            start_brace = full_payload.rfind("{", 0, idx)
-            if start_brace != -1:
-                brace_count = 0
-                in_string = False
-                escape = False
-                end_idx = -1
-
-                for i in range(start_brace, len(full_payload)):
-                    char = full_payload[i]
-                    if escape:
-                        escape = False
-                        continue
-                    if char == "\\":
-                        escape = True
-                        continue
-                    if char == '"':
-                        in_string = not in_string
-                        continue
-                    if not in_string:
-                        if char == "{":
-                            brace_count += 1
-                        elif char == "}":
-                            brace_count -= 1
-                            if brace_count == 0:
-                                end_idx = i + 1
-                                break
-
-                if end_idx != -1:
-                    json_str = full_payload[start_brace:end_idx]
-                    try:
-                        obj = json.loads(json_str)
-                        if isinstance(obj, dict) and "itemName" in obj and "value" in obj:
-                            name = obj["itemName"].strip()
-                            results[name] = obj
-                    except Exception:
-                        pass
-
-            idx += 11
-
-        return results
+        Parses ``/tr/fon-bilgileri/ozet/{permalink}`` to return the latest
+        official ``IZAHNAME``, ``BILGI_FORMU`` (YBF), ``ICTUZUK``,
+        ``SEMSIYE_ICTUZUK``, ``TANITIM_FORMU``, and ``IHRAC_BELGESI`` links
+        regardless of publication date.
+        """
+        http = self._require_http()
+        url = f"{FUND_SUMMARY_URL}/{permalink}"
+        html = http.get_html(url)
+        return parse_fund_summary_from_html(html, permalink)
 
     # ------------------------------------------------------------------
     # Disclosure methods
@@ -613,6 +591,7 @@ class Kap:
         disclosure: int | str | Disclosure,
         *,
         as_text: bool = False,
+        use_export: bool = False,
     ) -> str:
         """Fetch a disclosure detail page as raw HTML or extracted plain text.
 
@@ -624,8 +603,20 @@ class Kap:
         as_text:
             When ``True``, strip scripts/styles/markup and return clean plain
             text suitable for search or LLM processing.
+        use_export:
+            When ``True``, fetch the clean table-only export endpoint
+            (``/tr/api/notification/export/excel/{index}``) without navbar or
+            editor chrome.
         """
         http = self._require_http()
+        if use_export:
+            idx = self._extract_disclosure_index(disclosure)
+            html = http.get_html(f"{DISCLOSURE_EXPORT_EXCEL_URL}/{idx}")
+            if as_text:
+                text = extract_disclosure_export_text(html)
+                return text if text else KapHttpClient.extract_text(html)
+            return html
+
         if isinstance(disclosure, Disclosure):
             url = disclosure.url
         elif isinstance(disclosure, int):
@@ -643,6 +634,69 @@ class Kap:
         if as_text:
             return KapHttpClient.extract_text(html)
         return html
+
+    def fetch_disclosure_tables(
+        self,
+        disclosure: int | str | Disclosure,
+    ) -> list[list[list[str]]]:
+        """Fetch structured HTML tables from a disclosure's clean export endpoint."""
+        http = self._require_http()
+        idx = self._extract_disclosure_index(disclosure)
+        html = http.get_html(f"{DISCLOSURE_EXPORT_EXCEL_URL}/{idx}")
+        return parse_disclosure_export_tables(html)
+
+    def fetch_expected_fund_disclosures(
+        self,
+        *,
+        fund_group: FundGroup | str | None = None,
+        fund_oids: list[str] | None = None,
+        member_oids: list[str] | None = None,
+    ) -> list[ExpectedDisclosure]:
+        """Return scheduled upcoming disclosures for funds."""
+        http = self._require_http()
+        group = FundGroup(fund_group) if isinstance(fund_group, str) else fund_group
+        body = ExpectedFundDisclosureQueryBody(
+            fundTypeList=[group.value] if group else [],
+            mkkMemberOidList=member_oids or [],
+            fundOidList=fund_oids or [],
+        )
+        rows = http.post(EXPECTED_FUND_DISCLOSURES_URL, body)
+        return [ExpectedDisclosure.from_row(ExpectedDisclosureRow.model_validate(r)) for r in rows]
+
+    def fetch_expected_company_disclosures(
+        self,
+        company: str | Sequence[str] | None = None,
+        *,
+        start_date: DateLike | None = None,
+        end_date: DateLike | None = None,
+    ) -> list[ExpectedDisclosure]:
+        """Return scheduled upcoming disclosures for BIST companies."""
+        http = self._require_http()
+        member_oids = self._resolve_member_oids(company)
+        body = ExpectedCompanyDisclosureQueryBody(
+            mkkMemberOidList=member_oids,
+            fromDate=_date_str(start_date) if start_date is not None else "",
+            toDate=_date_str(end_date) if end_date is not None else "",
+        )
+        rows = http.post(EXPECTED_COMPANY_DISCLOSURES_URL, body)
+        return [ExpectedDisclosure.from_row(ExpectedDisclosureRow.model_validate(r)) for r in rows]
+
+    def fetch_live_disclosures(self) -> list[LiveDisclosure]:
+        """Return the latest market-wide lightweight disclosure feed from KAP."""
+        http = self._require_http()
+        rows = http.get(DISCLOSURE_LIVE_URL)
+        return [LiveDisclosure.from_row(LiveDisclosureRow.model_validate(r)) for r in rows]
+
+    def download_annual_archive(self, oid: str, year: int) -> bytes:
+        """Download KAP's annual ZIP archive of disclosure texts for an entity OID."""
+        cleaned_oid = oid.strip()
+        if not cleaned_oid:
+            raise ValueError("oid must not be empty")
+        if year < 2000:
+            raise ValueError("year must be >= 2000")
+        http = self._require_http()
+        url = f"{BATCH_NEWS_YEAR_URL}/{cleaned_oid}/{year}"
+        return http.get_bytes(url, headers={"Referer": f"{BASE_URL}/"})
 
     def fetch_attachments(self, disclosure_index: int) -> list[Attachment]:
         """Return all attachments for the given disclosure index.
@@ -734,6 +788,23 @@ class Kap:
         with self._cache_lock:
             self._companies_cache = by_ticker
             self._companies_by_oid_cache = by_oid
+
+    @staticmethod
+    def _extract_disclosure_index(disclosure: int | str | Disclosure) -> int:
+        """Extract numeric KAP disclosure index from an int, numeric str, URL, or model."""
+        if isinstance(disclosure, Disclosure):
+            return disclosure.index
+        if isinstance(disclosure, int):
+            return disclosure
+        value = disclosure.strip()
+        if not value:
+            raise ValueError("disclosure must not be empty")
+        if value.isdigit():
+            return int(value)
+        match = re.search(r"/Bildirim/(\d+)\b", value, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+        raise ValueError(f"Cannot extract disclosure index from: {disclosure!r}")
 
     @staticmethod
     def _looks_like_oid(value: str) -> bool:

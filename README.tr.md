@@ -218,13 +218,19 @@ except KapError as e:
 | `find_company(ticker, *, refresh=False)` | Büyük/küçük harf duyarsız hisse kodu → `Company` |
 | `fetch_funds(fund_group, *, include_liquidated=False, refresh=False)` | Aktif (ve isteğe bağlı tasfiye edilmiş) fon listesi |
 | `fetch_fund_members(fund_group, *, refresh=False)` | Fon grubuna ait portföy yönetim şirketleri |
-| `fetch_fund_general_info(permalink)` | KAP fon bilgi sayfasındaki genel bilgiler |
+| `fetch_fund_general_info(permalink)` | KAP fon bilgi sayfasındaki genel bilgiler (Next.js RSC `$xx` referansları çözümlenir) |
+| `fetch_fund_summary(permalink) -> FundSummary` | Fonun sabit güncel resmi belgeleri (`IZAHNAME`, `BILGI_FORMU`, `ICTUZUK`, …) |
 | `fetch_disclosures(company, start_date, end_date, *, subject_oids=None, disclosure_class=None)` | Tek şirket, şirket listesi veya tüm BIST (`None`) bildirimleri (otomatik yıl bölmeli) |
 | `fetch_fund_disclosures(start_date, end_date, *, fund_code=None, fund_group=None, fund_oids=None, subject_oids=None, disclosure_class=None)` | Fon bildirimleri (otomatik yıl + 90 gün bölmeli) |
 | `fetch_fund_disclosures_by_filter(fund_oid, subject_oid, days=365)` | Tek fon için tarih sınırı olmayan GET uç noktası |
-| `fetch_disclosure_detail(disclosure, *, as_text=False)` | Bildirim HTML veya temizlenmiş düz metin çıktısı |
+| `fetch_disclosure_detail(disclosure, *, as_text=False, use_export=False)` | Bildirim HTML veya temizlenmiş düz metin çıktısı (`use_export=True` menüsüz temiz export HTML kullanır) |
+| `fetch_disclosure_tables(disclosure) -> list[list[list[str]]]` | Temiz export HTML'inden yapısal tablolar (TGO/TER ve komisyon bildirimleri için ideal) |
+| `fetch_expected_fund_disclosures(*, fund_group=None, fund_oids=None, member_oids=None)` | Beklenen fon bildirimi takvimi |
+| `fetch_expected_company_disclosures(company=None, *, start_date=None, end_date=None)` | Beklenen BIST şirket bildirimi takvimi |
+| `fetch_live_disclosures()` | Hafif tüm piyasa canlı KAP bildirim akışı |
 | `fetch_attachments(disclosure_index)` | Bildirim eklerinin dosya adı ve indirme URL listesi |
 | `download_attachment(attachment)` | Ek dosyayı `bytes` olarak indirir |
+| `download_annual_archive(oid, year)` | Bir kurum/fonun yıllık bildirim metinleri ZIP arşivini indirir |
 
 ### Başlıca Enumlar
 

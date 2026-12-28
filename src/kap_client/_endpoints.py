@@ -25,9 +25,17 @@ DISCLOSURE_DETAIL_URL = f"{BASE_URL}/tr/Bildirim"  # + /{index}
 
 FUND_LIST_URL = f"{BASE_URL}/tr/api/fund/criteria"  # + /{group}/Y|T
 FUND_MEMBERS_URL = f"{BASE_URL}/tr/api/fund/founder"  # + /{group}
+FUND_SUMMARY_URL = f"{BASE_URL}/tr/fon-bilgileri/ozet"  # + /{permalink}
+FUND_GENERAL_INFO_URL = f"{BASE_URL}/tr/fon-bilgileri/genel"  # + /{permalink}
 COMPANY_ITEMS_URL = f"{BASE_URL}/tr/api/company/items"  # + /{memberType}/A|P
 NOTIFICATION_ATTACHMENT_URL = f"{BASE_URL}/tr/api/notification/attachment-detail"  # + /{index}
 FILE_DOWNLOAD_URL = f"{BASE_URL}/tr/api/file/download"  # + /{objId}
+DISCLOSURE_EXPORT_EXCEL_URL = f"{BASE_URL}/tr/api/notification/export/excel"  # + /{index}
+DISCLOSURE_PDF_URL = f"{BASE_URL}/tr/api/BildirimPdf"  # + /{index}
+DISCLOSURE_LIVE_URL = f"{BASE_URL}/tr/api/disclosure/list/light"
+EXPECTED_FUND_DISCLOSURES_URL = f"{BASE_URL}/tr/api/expected-disclosure-inquiry/fund"
+EXPECTED_COMPANY_DISCLOSURES_URL = f"{BASE_URL}/tr/api/expected-disclosure-inquiry/company"
+BATCH_NEWS_YEAR_URL = f"{BASE_URL}/tr/api/batch-news/file-by-year"  # + /{oid}/{year}
 # Fund-specific filter endpoint (no date-range limit): GET /FILTERYFBF/{fund_oid}/{subject_oid}/{days}
 FUND_DISCLOSURE_FILTER_URL = f"{BASE_URL}/tr/api/disclosure/filter/FILTERYFBF"
 
@@ -237,6 +245,59 @@ class FundRow(BaseModel):
         if isinstance(v, str):
             return v.strip().upper() in {"TRUE", "1", "EVET", "Y", "ACTIVE"}
         return bool(v)
+
+
+class ExpectedFundDisclosureQueryBody(BaseModel):
+    """Wire-format body for POST /tr/api/expected-disclosure-inquiry/fund."""
+
+    fundTypeList: list[str] = []
+    mkkMemberOidList: list[str] = []
+    fundOidList: list[str] = []
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+
+class ExpectedCompanyDisclosureQueryBody(BaseModel):
+    """Wire-format body for POST /tr/api/expected-disclosure-inquiry/company."""
+
+    mkkMemberOidList: list[str] = []
+    fromDate: str = ""
+    toDate: str = ""
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+
+class ExpectedDisclosureRow(BaseModel):
+    """One row from expected-disclosure-inquiry endpoints."""
+
+    startDate: str | None = None
+    endDate: str | None = None
+    fundCode: str | None = None
+    fundName: str | None = None
+    companyTitle: str | None = None
+    stockCode: str | None = None
+    ruleType: str | None = None
+    subject: str | None = None
+    year: int | None = None
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+
+class LiveDisclosureRow(BaseModel):
+    """One row from GET /tr/api/disclosure/list/light."""
+
+    disclosureIndex: int
+    publishDate: str = ""
+    title: str | None = None
+    subject: str | None = None
+    summary: str | None = None
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+    @field_validator("disclosureIndex", mode="before")
+    @classmethod
+    def coerce_int(cls, v: Any) -> int:
+        return int(v)
 
 
 class FilterDisclosureBasic(BaseModel):
